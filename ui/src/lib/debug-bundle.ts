@@ -109,18 +109,40 @@ function claudeSummarize(record: DebugRecord): DebugSummary {
 // event_msg | response_item; payload shape depends on type.
 // ---------------------------------------------------------------------------
 
+interface CodexDebugBundle {
+  sessionId?: string;
+  rows?: DebugRecord[];
+  relationship?: { role?: string | null; nickname?: string | null };
+  role?: string | null;
+  nickname?: string | null;
+  children?: CodexDebugBundle[];
+}
+
 function codexGroups(bundle: unknown): DebugGroup[] {
-  const b = (bundle ?? {}) as { rows?: DebugRecord[] };
-  const rows = b.rows ?? [];
-  return [
+  const b = (bundle ?? {}) as CodexDebugBundle;
+  const groups: DebugGroup[] = [
     {
       title: 'Rollout rows',
-      subtitle: `${rows.length} row${rows.length === 1 ? '' : 's'}`,
-      records: rows,
+      subtitle: `${(b.rows ?? []).length} row${(b.rows ?? []).length === 1 ? '' : 's'}`,
+      records: b.rows ?? [],
       summarize: codexSummarize,
       defaultOpen: true,
     },
   ];
+  const visit = (child: CodexDebugBundle) => {
+    const childRows = child.rows ?? [];
+    const role =
+      child.relationship?.nickname ?? child.nickname ?? child.relationship?.role ?? child.role;
+    groups.push({
+      title: role ? `Subagent · ${role}` : 'Subagent rollout rows',
+      subtitle: `${childRows.length} row${childRows.length === 1 ? '' : 's'}${child.sessionId ? ` · ${child.sessionId}` : ''}`,
+      records: childRows,
+      summarize: codexSummarize,
+    });
+    for (const nested of child.children ?? []) visit(nested);
+  };
+  for (const child of b.children ?? []) visit(child);
+  return groups;
 }
 
 function codexSummarize(record: DebugRecord): DebugSummary {

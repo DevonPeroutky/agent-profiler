@@ -297,6 +297,7 @@ function walkInferenceAndTool(
   parentInferenceSpanId: string | null = null,
 ): void {
   if (span.name === 'inference') {
+    if (span.attributes['agent_trace.codex.zero_inference_turn']) return;
     emit('inference', span, depth, span.spanId);
     // Tool spans now nest under the inference whose tool_use block emitted
     // them. Descend so they still appear in the Steps list, indented one

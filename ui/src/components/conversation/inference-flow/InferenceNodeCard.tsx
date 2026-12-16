@@ -77,6 +77,11 @@ export function InferenceNodeCard({ node, demoted, onSelect }: Props) {
         >
           {shortModel(node.model)}
         </span>
+        {node.reasoningEffort && (
+          <span className="truncate rounded border border-border px-1 font-mono text-[9px] text-muted-foreground">
+            {node.reasoningEffort}
+          </span>
+        )}
         {node.durationMs > 0 && (
           <span className="ml-auto font-mono text-[10px] text-muted-foreground/70">
             {fmt.ms(node.durationMs)}

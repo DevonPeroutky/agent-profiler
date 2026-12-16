@@ -1,5 +1,6 @@
-import type { ConversationSummary, SpanNode, Turn } from '@/types';
+import type { ConversationSummary, SpanNode } from '@/types';
 import { fmt } from './format';
+import { buildInferenceFlowModel } from './inference-flow/transforms';
 
 interface Props {
   conversation: ConversationSummary;
@@ -21,7 +22,8 @@ function walkPeakContext(node: SpanNode, acc: InferenceWalk): InferenceWalk {
   return acc;
 }
 
-function deriveAggregates(turns: readonly Turn[]) {
+export function deriveAggregates(conversation: ConversationSummary) {
+  const { turns } = conversation;
   let totalFresh = 0;
   let totalCacheRead = 0;
   let totalCacheWrite = 0;
@@ -36,6 +38,22 @@ function deriveAggregates(turns: readonly Turn[]) {
     totalOutput += turn.contextTokens.output;
     inferenceCount += Number(turn.root.attributes['agent_trace.turn.request_count'] ?? 0);
     walkPeakContext(turn.root, walk);
+  }
+
+  if (conversation.harness === 'codex') {
+    const model = buildInferenceFlowModel(conversation);
+    totalFresh = model.conversationTotals.input;
+    totalCacheRead = model.conversationTotals.cacheRead;
+    totalCacheWrite = model.conversationTotals.cacheCreation;
+    totalOutput = model.conversationTotals.output;
+    for (const group of conversation.unattached) walkPeakContext(group.root, walk);
+    for (const nodes of model.branches.values()) {
+      for (const node of nodes) {
+        for (const dispatch of node.dispatches) {
+          if (dispatch.directThread) inferenceCount += dispatch.requestCount;
+        }
+      }
+    }
   }
 
   const totalInput = totalFresh + totalCacheRead + totalCacheWrite;
@@ -58,7 +76,7 @@ function deriveAggregates(turns: readonly Turn[]) {
 export function ConversationOverview({ conversation }: Props) {
   if (conversation.turns.length === 0) return null;
 
-  const a = deriveAggregates(conversation.turns);
+  const a = deriveAggregates(conversation);
   const { turnCount, toolCount, durationMs } = conversation;
 
   return (

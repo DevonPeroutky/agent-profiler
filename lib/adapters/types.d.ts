@@ -37,6 +37,10 @@ export interface SessionFile {
   mtimeMs: number;
   /** Opaque cache-key component — any monotonic value. */
   sizeBytes: number;
+  /** Optional deterministic version covering all files in a grouped session. */
+  fingerprint?: string;
+  /** Other session IDs which resolve to this grouped transcript bundle. */
+  aliases?: string[];
   /** Adapter-internal extras (paired files, sidecars, etc.). */
   extras?: Record<string, unknown>;
 }
@@ -47,7 +51,7 @@ export interface HarnessAdapter<TBundle = unknown> {
   /** Walk disk; return discoverable sessions sorted mtime desc, sessionId asc tiebreaker. */
   discover(): SessionFile[];
   /** Read the session's raw transcript bundle. Adapter-internal shape. */
-  read(file: SessionFile): TBundle;
+  read(file: SessionFile, requestedSessionId?: string): TBundle;
   /** Pure transform from bundle to TraceSummary[]. */
   transform(sessionId: string, bundle: TBundle): TraceSummary[];
 }

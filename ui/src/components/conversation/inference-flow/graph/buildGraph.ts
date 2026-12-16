@@ -134,7 +134,9 @@ function emitSegmentChain(args: EmitChainArgs): ChainResult | null {
         pushEdge(acc, nodeId, sub.entryId, 'dispatch', 'right', 'top');
         // Subagent's trailing exits flow back to the next segment as
         // `return`-toned edges (control returning to the parent inference).
-        prevExits = sub.exits.map((e) => ({ ...e, tone: 'return' as const }));
+        prevExits = seg.dispatchAfter.directThread
+          ? [{ id: nodeId, handle: 'bottom', tone: 'subagent' }]
+          : sub.exits.map((e) => ({ ...e, tone: 'return' as const }));
       } else {
         prevExits = [{ id: nodeId, handle: 'bottom', tone: 'default' }];
       }
@@ -250,10 +252,18 @@ function emitTurnGroup(
       acc,
     });
     exits = result?.exits ?? [promptExit];
+    // Codex can expose a thread parent link while omitting the exact
+    // spawn-to-thread call id. Those structural children are attached to the
+    // turn, and shown after its inference rail without inventing a tool call.
+    for (const d of group.syntheticDispatches) {
+      if (d.directThread) emitSubagentChainUnderPrompt(d, model, acc, [promptExit]);
+      else exits = emitSubagentChainUnderPrompt(d, model, acc, exits);
+    }
   } else if (group.syntheticDispatches.length > 0) {
     let chainExits: RailExit[] = [promptExit];
     for (const d of group.syntheticDispatches) {
-      chainExits = emitSubagentChainUnderPrompt(d, model, acc, chainExits);
+      if (d.directThread) emitSubagentChainUnderPrompt(d, model, acc, [promptExit]);
+      else chainExits = emitSubagentChainUnderPrompt(d, model, acc, chainExits);
     }
     exits = chainExits;
   } else {
