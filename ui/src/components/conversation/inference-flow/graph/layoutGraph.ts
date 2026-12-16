@@ -169,6 +169,34 @@ function layoutTurnGroup(
     );
     maxRight = Math.max(maxRight, offsetX + box.width);
     chainHeight = box.height;
+
+    // Codex child threads can be attached to a turn without a reliable
+    // inference dispatch parent. buildGraph wires those branches from the
+    // prompt, so place them in a separate column after the regular inference
+    // and dispatch columns. Leaving them out here keeps their initial (0, 0)
+    // positions, overlapping the prompt and other nodes.
+    if (group.syntheticDispatches.length > 0) {
+      const childX = offsetX + box.width + HORIZONTAL_GAP;
+      let childY = chainTopY;
+      for (const dispatch of group.syntheticDispatches) {
+        const inferences = model.branches.get(dispatch.childBranchId) ?? [];
+        if (inferences.length === 0) continue;
+
+        const childBox = layoutSegmentChain(
+          dispatch.childBranchId,
+          segmentInferences(inferences),
+          positions,
+          model,
+          childX,
+          childY,
+          collapsed,
+        );
+        maxRight = Math.max(maxRight, childX + childBox.width);
+        childY += childBox.height + RAIL_GAP;
+      }
+      const childrenHeight = Math.max(0, childY - chainTopY - RAIL_GAP);
+      chainHeight = Math.max(chainHeight, childrenHeight);
+    }
   } else if (group.syntheticDispatches.length > 0) {
     let cursorY = chainTopY;
     for (const d of group.syntheticDispatches) {

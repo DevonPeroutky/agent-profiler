@@ -17,6 +17,7 @@ export interface Dispatch {
   childBranchId: string;
   subagentTokens: InferenceTokens;
   requestCount: number;
+  directThread?: boolean;
 }
 
 export interface InferenceNode {
@@ -28,6 +29,7 @@ export interface InferenceNode {
   turnNumber: number | null;
   requestId: string | null;
   model: string | null;
+  reasoningEffort: string | null;
   stopReason: string | null;
   has: Record<ContentKind, boolean>;
   tokens: InferenceTokens;
@@ -99,6 +101,13 @@ function deriveDispatchType(toolName: string, dt: SpanNode, subagentSpan: SpanNo
   );
 }
 
+function codexThreadLabel(span: SpanNode): string | null {
+  const nickname = asString(span.attributes['agent_trace.subagent.nickname']);
+  const role = asString(span.attributes['agent_trace.subagent.role']);
+  if (nickname && role && nickname !== role) return `${nickname} · ${role}`;
+  return nickname ?? role;
+}
+
 function readInferenceTokens(span: SpanNode): InferenceTokens {
   return {
     input: Number(span.attributes['gen_ai.usage.input_tokens'] ?? 0),
@@ -143,6 +152,8 @@ function categorizeInferenceChildren(inf: SpanNode): {
 interface BuildContext {
   branches: Map<string, InferenceNode[]>;
   unattachedBranchIds: string[];
+  codexChildBranchIds: Set<string>;
+  isCodex: boolean;
 }
 
 function pushNode(
@@ -216,6 +227,9 @@ function buildInferenceNode(
     turnNumber,
     requestId: asString(inf.attributes['agent_trace.inference.request_id']),
     model: asString(inf.attributes['gen_ai.request.model']),
+    reasoningEffort:
+      asString(inf.attributes['agent_trace.codex.reasoning_effort']) ??
+      asString(inf.attributes['gen_ai.request.reasoning_effort']),
     stopReason:
       asString(inf.attributes['agent_trace.response.stop_reason']) ??
       asString(inf.attributes['agent_trace.inference.stop_reason']),
@@ -230,8 +244,10 @@ function buildInferenceNode(
     emittedTools,
     dispatches,
     span: inf,
-    isSynthetic: false,
-    syntheticLabel: null,
+    isSynthetic: Boolean(inf.attributes['agent_trace.codex.zero_inference_turn']),
+    syntheticLabel: inf.attributes['agent_trace.codex.zero_inference_turn']
+      ? 'No inference yet'
+      : null,
     isUnattached,
   };
 }
@@ -265,6 +281,56 @@ function walkSubagentChildren(
       continue;
     }
     const eventType = child.attributes?.['agent_trace.event_type'];
+    if (eventType === 'turn') {
+      // Codex child wrappers may contain one or more complete turns.
+      walkSubagentChildren(child, branchId, parentNodeId, depth, turnNumber, ctx, isUnattached);
+      continue;
+    }
+    if (eventType === 'subagent_group' && ctx.isCodex) {
+      const threadSpans = child.children.filter(
+        (node) => node.attributes?.['agent_trace.event_type'] === 'subagent',
+      );
+      const dispatches: Dispatch[] = threadSpans.map((thread) => {
+        const childBranchId = `${branchId}:${thread.spanId}`;
+        ctx.branches.set(childBranchId, []);
+        walkSubagentChildren(thread, childBranchId, null, depth + 1, turnNumber, ctx, false);
+        return {
+          dispatchToolSpan: thread,
+          toolName: 'Codex subagent',
+          subagentType: codexThreadLabel(thread),
+          description: null,
+          childBranchId,
+          subagentTokens: { ...ZERO_TOKENS },
+          requestCount: 0,
+          directThread: true,
+        };
+      });
+      if (dispatches.length > 0) {
+        ctx.branches.get(branchId)?.push({
+          id: `codex-nested:${child.spanId}`,
+          branchId,
+          parentNodeId,
+          depth,
+          ordinal: (ctx.branches.get(branchId)?.length ?? 0) + 1,
+          turnNumber,
+          requestId: null,
+          model: null,
+          reasoningEffort: null,
+          stopReason: null,
+          has: { thinking: false, text: false, tool_use: false },
+          tokens: { ...ZERO_TOKENS },
+          durationMs: 0,
+          precedingTools: [],
+          emittedTools: [],
+          dispatches,
+          span: child,
+          isSynthetic: true,
+          syntheticLabel: null,
+          isUnattached,
+        });
+      }
+      continue;
+    }
     if (eventType === 'subagent' || eventType === 'subagent_group') {
       walkSubagentChildren(child, branchId, parentNodeId, depth, turnNumber, ctx, isUnattached);
     }
@@ -290,6 +356,7 @@ function makeSyntheticNode(turn: Turn, ordinal: number): InferenceNode {
     turnNumber: turn.turnNumber,
     requestId: null,
     model: null,
+    reasoningEffort: null,
     stopReason: null,
     has: { thinking: false, text: false, tool_use: false },
     tokens: { ...ZERO_TOKENS },
@@ -352,13 +419,163 @@ function walkTurn(turn: Turn, ctx: BuildContext): void {
       requestCount: Number.isFinite(requestCount) ? requestCount : 0,
     });
   }
+
+  // Codex can expose a thread relationship without a reliable spawn tool
+  // call id. Keep those child threads as turn-level branches instead of
+  // attaching them to an arbitrary inference span.
+  const childThreads: SpanNode[] = [];
+  const collectThreadSpans = (span: SpanNode) => {
+    for (const child of span.children) {
+      const eventType = child.attributes?.['agent_trace.event_type'];
+      if (eventType === 'subagent') childThreads.push(child);
+      else if (eventType === 'subagent_group') collectThreadSpans(child);
+    }
+  };
+  collectThreadSpans(turn.root);
+  if (childThreads.length > 0) {
+    const dispatches: Dispatch[] = [];
+    for (const child of childThreads) {
+      const childBranchId = `${turn.traceId}:${child.spanId}`;
+      ctx.branches.set(childBranchId, []);
+      ctx.codexChildBranchIds.add(childBranchId);
+      walkSubagentChildren(child, childBranchId, null, 1, turn.turnNumber, ctx, false);
+      dispatches.push({
+        // This is a structural thread span, not a tool invocation. The graph
+        // uses it only as a label and selection target for the branch.
+        dispatchToolSpan: child,
+        toolName: 'Codex subagent',
+        subagentType: codexThreadLabel(child),
+        description: null,
+        childBranchId,
+        subagentTokens: { ...ZERO_TOKENS },
+        requestCount: 0,
+        directThread: true,
+      });
+    }
+    const synthetic: InferenceNode = {
+      id: `codex-children:${turn.traceId}`,
+      branchId: 'main',
+      parentNodeId: null,
+      depth: 0,
+      ordinal: (ctx.branches.get('main') ?? []).length + 1,
+      turnNumber: turn.turnNumber,
+      requestId: null,
+      model: null,
+      reasoningEffort: null,
+      stopReason: null,
+      has: { thinking: false, text: false, tool_use: false },
+      tokens: { ...ZERO_TOKENS },
+      durationMs: 0,
+      precedingTools: [],
+      emittedTools: [],
+      dispatches,
+      span: turn.root,
+      isSynthetic: true,
+      syntheticLabel: null,
+      isUnattached: false,
+    };
+    ctx.branches.get('main')?.push(synthetic);
+  }
 }
 
 function walkUnattached(group: UnattachedGroup, index: number, ctx: BuildContext): void {
   const branchId = `unattached:${index}`;
   ctx.branches.set(branchId, []);
   ctx.unattachedBranchIds.push(branchId);
-  walkSubagentChildren(group.root, branchId, null, 0, null, ctx, true);
+  if (!ctx.isCodex) {
+    walkSubagentChildren(group.root, branchId, null, 0, null, ctx, true);
+    return;
+  }
+  if (group.root.attributes?.['agent_trace.event_type'] === 'subagent') {
+    const childBranchId = `${branchId}:${group.root.spanId}`;
+    ctx.branches.set(childBranchId, []);
+    ctx.codexChildBranchIds.add(childBranchId);
+    walkSubagentChildren(group.root, childBranchId, null, 1, null, ctx, false);
+    const dispatch: Dispatch = {
+      dispatchToolSpan: group.root,
+      toolName: 'Codex subagent',
+      subagentType: codexThreadLabel(group.root),
+      description: null,
+      childBranchId,
+      subagentTokens: { ...ZERO_TOKENS },
+      requestCount: 0,
+      directThread: true,
+    };
+    ctx.branches.get(branchId)?.push({
+      id: `codex-unattached:${group.traceId}`,
+      branchId,
+      parentNodeId: null,
+      depth: 0,
+      ordinal: 1,
+      turnNumber: null,
+      requestId: null,
+      model: null,
+      reasoningEffort: null,
+      stopReason: null,
+      has: { thinking: false, text: false, tool_use: false },
+      tokens: { ...ZERO_TOKENS },
+      durationMs: 0,
+      precedingTools: [],
+      emittedTools: [],
+      dispatches: [dispatch],
+      span: group.root,
+      isSynthetic: true,
+      syntheticLabel: null,
+      isUnattached: true,
+    });
+    return;
+  }
+  const childThreads: SpanNode[] = [];
+  const collectThreadSpans = (span: SpanNode) => {
+    for (const child of span.children) {
+      const eventType = child.attributes?.['agent_trace.event_type'];
+      if (eventType === 'subagent') childThreads.push(child);
+      else if (eventType === 'subagent_group') collectThreadSpans(child);
+    }
+  };
+  collectThreadSpans(group.root);
+  if (childThreads.length === 0) {
+    walkSubagentChildren(group.root, branchId, null, 0, null, ctx, true);
+    return;
+  }
+  const dispatches: Dispatch[] = childThreads.map((child) => {
+    const childBranchId = `${branchId}:${child.spanId}`;
+    ctx.branches.set(childBranchId, []);
+    ctx.codexChildBranchIds.add(childBranchId);
+    walkSubagentChildren(child, childBranchId, null, 1, null, ctx, false);
+    return {
+      dispatchToolSpan: child,
+      toolName: 'Codex subagent',
+      subagentType: codexThreadLabel(child),
+      description: null,
+      childBranchId,
+      subagentTokens: { ...ZERO_TOKENS },
+      requestCount: 0,
+      directThread: true,
+    };
+  });
+  ctx.branches.get(branchId)?.push({
+    id: `codex-children:${group.traceId}`,
+    branchId,
+    parentNodeId: null,
+    depth: 0,
+    ordinal: 1,
+    turnNumber: null,
+    requestId: null,
+    model: null,
+    reasoningEffort: null,
+    stopReason: null,
+    has: { thinking: false, text: false, tool_use: false },
+    tokens: { ...ZERO_TOKENS },
+    durationMs: 0,
+    precedingTools: [],
+    emittedTools: [],
+    dispatches,
+    span: group.root,
+    isSynthetic: true,
+    syntheticLabel: null,
+    isUnattached: true,
+  });
 }
 
 function fillPrecedingTools(branches: Map<string, InferenceNode[]>): void {
@@ -376,6 +593,7 @@ function sumBranchTokens(
   branches: Map<string, InferenceNode[]>,
   branchId: string,
   out: InferenceTokens,
+  includeDescendants = true,
 ): void {
   const inferences = branches.get(branchId);
   if (!inferences) return;
@@ -386,9 +604,10 @@ function sumBranchTokens(
     out.output += inf.tokens.output;
     // A subagent inference can itself dispatch nested subagents — recurse
     // so the parent's totals include its descendants.
-    for (const d of inf.dispatches) {
-      sumBranchTokens(branches, d.childBranchId, out);
-    }
+    if (includeDescendants)
+      for (const d of inf.dispatches) {
+        sumBranchTokens(branches, d.childBranchId, out);
+      }
   }
 }
 
@@ -402,7 +621,7 @@ function aggregateSubagentTotals(branches: Map<string, InferenceNode[]>): Subage
           tokens: { ...ZERO_TOKENS },
           count: 0,
         };
-        sumBranchTokens(branches, d.childBranchId, slot.tokens);
+        sumBranchTokens(branches, d.childBranchId, slot.tokens, !d.directThread);
         slot.count += 1;
         byType.set(type, slot);
       }
@@ -435,12 +654,35 @@ export function buildInferenceFlowModel(conversation: ConversationSummary): Infe
   const ctx: BuildContext = {
     branches: new Map([['main', []]]),
     unattachedBranchIds: [],
+    codexChildBranchIds: new Set(),
+    isCodex: conversation.harness === 'codex',
   };
   for (const turn of conversation.turns) walkTurn(turn, ctx);
   conversation.unattached.forEach((g, i) => walkUnattached(g, i, ctx));
   fillPrecedingTools(ctx.branches);
+  for (const nodes of ctx.branches.values()) {
+    for (const node of nodes) {
+      for (const dispatch of node.dispatches) {
+        if (!dispatch.directThread) continue;
+        const tokens = { ...ZERO_TOKENS };
+        sumBranchTokens(ctx.branches, dispatch.childBranchId, tokens, false);
+        dispatch.subagentTokens = tokens;
+        dispatch.requestCount = (ctx.branches.get(dispatch.childBranchId) ?? []).filter(
+          (inference) =>
+            !inference.isSynthetic &&
+            !inference.span.attributes['agent_trace.codex.zero_inference_turn'],
+        ).length;
+      }
+    }
+  }
+  const totals = conversationTotals(conversation.turns);
+  // Codex child inference spans are structurally nested but remain their own
+  // usage source. Fold each rendered child branch into the conversation once.
+  if (conversation.harness === 'codex') {
+    for (const branchId of ctx.codexChildBranchIds) sumBranchTokens(ctx.branches, branchId, totals);
+  }
   return {
-    conversationTotals: conversationTotals(conversation.turns),
+    conversationTotals: totals,
     perSubagentTotals: aggregateSubagentTotals(ctx.branches),
     branches: ctx.branches,
     rootBranchId: 'main',

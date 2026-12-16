@@ -47,8 +47,10 @@ export function groupMainByTurn(
       groups.set(key, g);
     }
     if (inf.isSynthetic) {
-      g.span = inf.span;
-      g.isSlashCommand = true;
+      if (inf.syntheticLabel !== null) {
+        g.span = inf.span;
+        g.isSlashCommand = true;
+      }
       for (const d of inf.dispatches) g.syntheticDispatches.push(d);
       if (!g.promptLabel && inf.syntheticLabel) {
         g.promptLabel = inf.syntheticLabel;

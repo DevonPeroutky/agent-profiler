@@ -41,24 +41,26 @@ interface SessionFile {
   mainPath: string;      // primary transcript path; opaque to the registry
   mtimeMs: number;       // opaque cache-key component (any monotonic value)
   sizeBytes: number;     // opaque cache-key component (any monotonic value)
+  fingerprint?: string; // optional change detector for multi-file sessions
+  aliases?: string[];     // optional member IDs resolving to this transcript bundle
   extras?: Record<string, unknown>;  // adapter-internal extras
 }
 
 interface HarnessAdapter<TBundle = unknown> {
   id: string;                                                       // unique, e.g. 'claude-code'
   discover(): SessionFile[];                                        // walk disk
-  read(file: SessionFile): TBundle;                                 // I/O — adapter-private shape
+  read(file: SessionFile, requestedSessionId?: string): TBundle;    // I/O — adapter-private shape
   transform(sessionId: string, bundle: TBundle): TraceSummary[];    // pure
 }
 ```
 
 ### `TBundle` is adapter-private
 
-The registry treats `TBundle` as `unknown`. Claude Code's is `{ main, subagents }`; Codex's is `{ rows }`. Only the adapter's own `read` and `transform` ever see the shape. New adapters are free to pick whatever bundle shape best fits their source format.
+The registry treats `TBundle` as `unknown`. Claude Code's is `{ main, subagents }`; Codex's contains `rows` and a tree of child bundles. The adapter owns the shape; the Debug tab also interprets it for display. New adapters are free to pick whatever bundle shape best fits their source format.
 
 ### Cache keys are opaque
 
-`mtimeMs` and `sizeBytes` are *only* used by the store as a change-detection tuple. They don't have to come from `fs.stat`. A SQLite-backed harness could stuff `lastRowId` in `mtimeMs` and `0` in `sizeBytes` — as long as the pair changes when the session changes, the cache works correctly.
+`mtimeMs`, `sizeBytes`, and the optional `fingerprint` form the store's change-detection key. They don't have to come from `fs.stat`. A SQLite-backed harness could use `lastRowId` as `mtimeMs`. For a multi-file session, the fingerprint should reflect membership and every member's state; a change to any member must invalidate the bundle. `mtimeMs` also controls recency ordering. An adapter exposing aliases should honor `requestedSessionId` in `read` so the transcript endpoint can return the selected member's data; ordinary store reads omit it.
 
 ### The registry enforces two invariants, so adapters don't have to
 
@@ -81,7 +83,7 @@ A natural question is "why not collapse this into a single `file → TraceSummar
 
 3. **Read tolerance and read-boundary filters get isolated.** `read()` must tolerate live writes (torn trailing line, per-record try/catch, silent on bad lines). Adapters may also apply read-boundary *filters* — Codex strips its 10 KB `base_instructions.text` and replayed user/developer messages. Isolating these in `read()` means the transformer can assume filtered input and stay pure.
 
-4. **The cache can route on a cheap probe.** `discover()` produces the `(mtimeMs, sizeBytes)` tuple without ever opening the file. The store consults the cache before `read` or `transform` runs.
+4. **The cache can route on a cheap probe.** `discover()` produces cache-key components before the store calls `read` or `transform`.
 
 The cost of the seam is small — one extra typedef per adapter and one extra function. The Codex adapter is 25 lines.
 
@@ -94,7 +96,7 @@ These are not enforced by types — they're contractual obligations called out i
 ### `discover()`
 
 - Returns `SessionFile[]` sorted **mtime desc, sessionId asc** as tiebreaker. The tiebreaker matters because `readdir` order is not guaranteed across platforms and the UI surfaces "most recent first."
-- No I/O beyond stat-level metadata. Never parse a transcript here.
+- Keep discovery lightweight. If grouping requires transcript metadata, inspect only the necessary header rather than parsing complete transcripts.
 
 ### `read()`
 
